@@ -1,0 +1,17 @@
+
+telegram_bundle_id = "ph.telegra.Telegraph"
+# Placeholders: Make.py writes the real file (build-input/configuration-repository) from your own
+# api_id and api_hash (my.telegram.org). Telegram's official ones are never built with.
+telegram_api_id = "0"
+telegram_api_hash = ""
+telegram_team_id = "C67CF9S4VU"
+telegram_is_internal_build = "false"
+telegram_is_appstore_build = "true"
+telegram_appstore_id = "686449807"
+telegram_app_specific_url_scheme = "tg"
+telegram_premium_iap_product_id = "org.telegram.telegramPremium.monthly"
+telegram_aps_environment = "production"
+telegram_enable_siri = True
+telegram_enable_icloud = True
+telegram_enable_watch = True
+telegram_has_widget_runtime_extension = False

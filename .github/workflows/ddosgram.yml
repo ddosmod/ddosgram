@@ -1,0 +1,353 @@
+name: DDOSGRAM
+
+# Builds the fake-signed DDOSGRAM.ipa (release_arm64) on GitHub's Xcode 27 macOS runner.
+# Secrets: API_ID, API_HASH (required: your own, from https://my.telegram.org/apps);
+#          BUILDBUDDY_API_KEY (optional remote cache; variable BAZEL_REMOTE_CACHE_URL picks another host).
+# The IPA is signed with the self-signed certificate from ci/fake-codesigning: re-sign it
+# (Sideloadly, AltStore, zsign, a real Apple ID or certificate) before it installs on a device.
+# A clean build may not finish within one job: the Bazel step stops after `build_minutes`, the
+# cache is saved anyway, and the next run continues from it.
+# The same build on a Mac: build-system/DDBuild.sh (shares the ci/ helpers used here).
+
+on:
+  push:
+    branches: [main, ddosgram]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label (xcode-27 is the standard runner, xcode-27-xlarge a larger, billed one)
+        type: choice
+        options:
+          - xcode-27
+          - xcode-27-xlarge
+        default: xcode-27
+      build_minutes:
+        description: Minutes the Bazel build may run; it is stopped after that so the cache is still saved and the next run continues
+        type: number
+        default: 290
+      jobs:
+        description: Parallel Bazel actions (auto = CPU count; use 2 if the build runs out of memory)
+        type: string
+        default: auto
+      use_cache:
+        description: Restore the Bazel cache saved by earlier runs
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ddosgram-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BUNDLE_ID: com.ddosgram.app
+  # The fake certificate's team; ci/fake-codesigning's profiles are issued for it.
+  TEAM_ID: C67CF9S4VU
+  CODESIGNING_DIR: ci/fake-codesigning
+  # Raw size the Bazel disk cache (~/bazel-cache/disk) is trimmed to before it is saved. GitHub keeps
+  # 10 GB of compressed caches per repository; two entries of this size should fit. Downloads (Rust
+  # toolchains, the 562 MB Lean release, wasi-sdk) stay out of it: Bazel fetches them again each run,
+  # which is faster than spending the cache on them.
+  CACHE_LIMIT_GB: '8'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build DDOSGRAM.ipa
+    # Push builds take the defaults: inputs are empty outside workflow_dispatch.
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    timeout-minutes: 360
+    steps:
+      - name: Check secrets
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          missing=""
+          [ -n "${API_ID:-}" ] || missing="$missing API_ID"
+          [ -n "${API_HASH:-}" ] || missing="$missing API_HASH"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing. Add your own api_id and api_hash from https://my.telegram.org/apps in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          # The full check (official ids refused too) is ci/write_config.py, after checkout.
+          if ! [[ "$API_ID" =~ ^[1-9][0-9]*$ ]] || ! [[ "$API_HASH" =~ ^[0-9a-fA-F]{32}$ ]]; then
+            echo "::error::API_ID must be a number and API_HASH 32 hex characters (https://my.telegram.org/apps)"
+            exit 1
+          fi
+          echo "API_ID and API_HASH are set"
+
+      - name: Check out sources and submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select Xcode
+        env:
+          RUNNER_LABEL: ${{ inputs.runner || 'xcode-27' }}
+        run: |
+          XCODE_VERSION="$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')"
+          app="/Applications/Xcode_${XCODE_VERSION}.app"
+          if [ ! -d "$app" ]; then
+            # The image replaces a patch release with the next one (27.1 -> 27.1.1).
+            app="$(find /Applications -maxdepth 1 -name "Xcode_${XCODE_VERSION}*.app" | sort -V | tail -n 1)"
+          fi
+          if [ -z "$app" ] || [ ! -d "$app" ]; then
+            echo "::error::Xcode ${XCODE_VERSION} is not installed on ${RUNNER_LABEL}"
+            ls -d /Applications/Xcode*
+            exit 1
+          fi
+          app="$(cd "$app" && pwd -P)"
+          sudo xcode-select -s "$app/Contents/Developer"
+          actual="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          xcodebuild -version
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          {
+            echo "XCODE_APP=$app"
+            echo "XCODE_ACTUAL=$actual"
+            echo "DEVELOPER_DIR=$app/Contents/Developer"
+          } >> "$GITHUB_ENV"
+          if [ "$actual" != "$XCODE_VERSION" ]; then
+            echo "::warning::versions.json wants Xcode ${XCODE_VERSION}, building with ${actual}"
+          fi
+
+      - name: Free disk space
+        run: |
+          df -h /
+          # Every Xcode except the selected one (symlinks are left alone).
+          for x in /Applications/Xcode*.app; do
+            if [ -L "$x" ] || [ "$(cd "$x" && pwd -P)" = "$XCODE_APP" ]; then
+              continue
+            fi
+            echo "Removing $x"
+            sudo rm -rf "$x" &
+          done
+          # Simulator runtimes and devices: a device build needs none of them.
+          xcrun simctl shutdown all || true
+          xcrun simctl delete all || true
+          xcrun simctl runtime delete all || true
+          # Toolchains this build does not use (Bazel brings its own Rust; nothing needs Go).
+          for d in "${ANDROID_HOME:-$HOME/Library/Android/sdk}" "$HOME/.dotnet" /usr/local/share/dotnet \
+                   "$HOME/hostedtoolcache/CodeQL" "$HOME/hostedtoolcache/go" "$HOME/.rustup" "$HOME/.cargo" \
+                   "$HOME/Library/Developer/CoreSimulator/Caches" "$HOME/Library/Caches/Homebrew"; do
+            if [ -e "$d" ]; then
+              echo "Removing $d"
+              sudo rm -rf "$d" &
+            fi
+          done
+          wait
+          # Symlinks that pointed at a removed Xcode.
+          for x in /Applications/Xcode*.app; do
+            if [ -L "$x" ] && [ ! -e "$x" ]; then
+              sudo rm -f "$x"
+            fi
+          done
+          ls -ld /Applications/Xcode*
+          df -h /
+          # Bazel's outputs, the extracted toolchains (Rust, Lean ~2 GB unpacked, wasi-sdk) and the
+          # restored cache all land on this disk.
+          free_gb="$(df -g / | awk 'NR == 2 { print $4 }')"
+          if [ "$free_gb" -lt 50 ]; then
+            echo "::warning::Only ${free_gb} GB free after cleanup; a clean build needs about 50 GB"
+          fi
+
+      - name: Restore Bazel cache
+        if: github.event_name != 'workflow_dispatch' || inputs.use_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/bazel-cache/disk
+          key: bazel-${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_ACTUAL }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            bazel-${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_ACTUAL }}-
+
+      - name: Write build configuration
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          # Refuses a malformed or the official Telegram api_id / api_hash.
+          python3 ci/write_config.py "$RUNNER_TEMP/ddosgram-configuration.json" \
+            --bundle-id "$BUNDLE_ID" --team-id "$TEAM_ID"
+          echo "CONFIG_PATH=$RUNNER_TEMP/ddosgram-configuration.json" >> "$GITHUB_ENV"
+
+      - name: Import the fake signing certificate
+        run: |
+          # Decodes every profile with `security cms -D`, as rules_apple does, and checks ids, dates
+          # and Make.py's profile selection.
+          python3 ci/fake_profiles.py check --bundle-id "$BUNDLE_ID" --team-id "$TEAM_ID" --min-days-left 30
+          password="$(uuidgen)"
+          echo "::add-mask::$password"
+          keychain="$RUNNER_TEMP/ddosgram-signing.keychain-db"
+          DD_KEYCHAIN_PASSWORD="$password" ci/signing_keychain.sh "$CODESIGNING_DIR" "$keychain"
+          security find-identity -p codesigning "$keychain"
+          {
+            echo "KEYCHAIN=$keychain"
+            echo "KEYCHAIN_PASSWORD=$password"
+          } >> "$GITHUB_ENV"
+
+      - name: Metal toolchain
+        run: ci/metal_toolchain.sh
+
+      - name: Prepare sources
+        run: |
+          # Pins bazel to the selected Xcode, then GGPatches into rules_apple and tgcalls.
+          build-system/GGXcodeConfig.sh
+          build-system/DDPatches.sh apply
+
+      - name: Configure Bazel
+        id: bazelrc
+        env:
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+          REMOTE_CACHE_URL: ${{ vars.BAZEL_REMOTE_CACHE_URL }}
+          JOBS: ${{ inputs.jobs || 'auto' }}
+        run: |
+          mkdir -p "$HOME/bazel-cache/disk"
+          memory_mb=$(( $(sysctl -n hw.memsize) / 1048576 ))
+          # ~/.bazelrc is read by every bazel call Make.py makes; Make.py itself has no way to
+          # pass extra flags (its --bazelArguments is parsed but never used).
+          {
+            echo "startup --host_jvm_args=-Xmx$(( memory_mb * 40 / 100 ))m"
+            echo "build --jobs=${JOBS}"
+            echo "build --local_resources=memory=HOST_RAM*.6"
+            echo "build --local_resources=cpu=HOST_CPUS"
+            # One-shot CI build: keep less Skyframe state in the Bazel server's heap.
+            echo "build --discard_analysis_cache"
+            echo "build --nokeep_state_after_build"
+            echo "build --notrack_incremental_state"
+            echo "build --show_progress_rate_limit=30"
+          } > "$HOME/.bazelrc"
+          if [ -n "${BUILDBUDDY_API_KEY:-}" ]; then
+            # Remote cache in addition to --disk_cache. Not Make.py's --cacheHost: that also
+            # routes every external download through the cache host (--experimental_remote_downloader)
+            # and has no way to send the API key header.
+            {
+              echo "build --remote_cache=${REMOTE_CACHE_URL:-grpcs://remote.buildbuddy.io}"
+              echo "build --remote_header=x-buildbuddy-api-key=$BUILDBUDDY_API_KEY"
+              echo "build --remote_timeout=600s"
+              echo "build --remote_cache_compression"
+            } >> "$HOME/.bazelrc"
+            echo "Remote cache: ${REMOTE_CACHE_URL:-grpcs://remote.buildbuddy.io}"
+          else
+            echo "Remote cache: off (add the BUILDBUDDY_API_KEY secret to use one)"
+          fi
+          sed 's/\(x-buildbuddy-api-key=\).*/\1***/' "$HOME/.bazelrc"
+          du -sh "$HOME/bazel-cache/disk"
+
+      - name: Build
+        id: build
+        timeout-minutes: ${{ inputs.build_minutes || 290 }}
+        run: |
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          df -h /
+          DD_CONFIG="$CONFIG_PATH" \
+          DD_CODESIGN="$CODESIGNING_DIR" \
+          DD_BUILD_NUMBER="$(( GITHUB_RUN_NUMBER + $(cat build_number_offset) ))" \
+          DD_CACHE_DIR="$HOME/bazel-cache/disk" \
+          DD_OUT="$RUNNER_TEMP/artifacts" \
+          DD_LOG="$RUNNER_TEMP/build.log" \
+            ci/build_ipa.sh
+
+      - name: Inspect the IPA
+        id: ipa
+        if: steps.build.outcome == 'success'
+        run: |
+          out="$RUNNER_TEMP/artifacts"
+          ls -la "$out"
+          check="$RUNNER_TEMP/ipa-check"
+          rm -rf "$check" && mkdir -p "$check"
+          unzip -q "$out/DDOSGRAM.ipa" -d "$check"
+          app="$(find "$check/Payload" -maxdepth 1 -name '*.app' | head -n 1)"
+          plist() { plutil -extract "$1" raw "$2" 2> /dev/null || echo '-'; }
+          bundle_id="$(plist CFBundleIdentifier "$app/Info.plist")"
+          version="$(plist CFBundleShortVersionString "$app/Info.plist")"
+          build="$(plist CFBundleVersion "$app/Info.plist")"
+          echo "App: $(basename "$app"), display name $(plist CFBundleDisplayName "$app/Info.plist")"
+          echo "Bundle id: $bundle_id, version $version ($build)"
+          for ext in "$app"/PlugIns/*.appex "$app"/Extensions/*.appex; do
+            if [ -d "$ext" ]; then
+              echo "  extension $(plist CFBundleIdentifier "$ext/Info.plist")"
+            fi
+          done
+          codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier)=' || true
+          status=0
+          if [ "$bundle_id" != "$BUNDLE_ID" ]; then
+            echo "::error::The IPA's bundle id is $bundle_id, not $BUNDLE_ID"
+            status=1
+          fi
+          # The VLESS core (Go) is not part of DDOSGRAM.
+          if [ -e "$app/Frameworks/GGXrayCore.framework" ]; then
+            echo "::error::The IPA carries GGXrayCore.framework (the VLESS core)"
+            status=1
+          fi
+          rm -rf "$check"
+          {
+            echo "version=$version"
+            echo "name=DDOSGRAM-$version-$build"
+          } >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Upload DDOSGRAM.ipa
+        if: steps.ipa.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.ipa.outputs.name }}
+          path: ${{ runner.temp }}/artifacts/DDOSGRAM.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload dSYMs
+        if: steps.ipa.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.ipa.outputs.name }}-dSYMs
+          path: ${{ runner.temp }}/artifacts/DDOSGRAM.DSYMs.zip
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload the build log
+        if: failure() && steps.build.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # The rest runs after a failed, timed-out or cancelled build too, so the next run starts
+      # from this one's cache.
+      - name: Stop Bazel
+        if: always() && steps.bazelrc.outcome == 'success'
+        timeout-minutes: 10
+        run: |
+          for b in build-input/bazel-*-darwin-arm64; do
+            if [ -x "$b" ]; then
+              "$b" shutdown || true
+            fi
+          done
+          df -h /
+          du -sh "$HOME/bazel-cache/disk" || true
+
+      - name: Trim Bazel disk cache
+        if: always() && steps.bazelrc.outcome == 'success'
+        run: python3 ci/trim_disk_cache.py "$HOME/bazel-cache/disk" "$CACHE_LIMIT_GB"
+
+      - name: Save Bazel cache
+        if: always() && steps.bazelrc.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/bazel-cache/disk
+          key: bazel-${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_ACTUAL }}-${{ github.run_id }}-${{ github.run_attempt }}
